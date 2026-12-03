@@ -19,5 +19,6 @@ import { TestsService } from './tests.service';
     MyTestAttemptsController,
   ],
   providers: [TestsService, TestAttemptsService],
+  exports: [TestsService],
 })
 export class TestsModule {}

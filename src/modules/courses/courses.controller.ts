@@ -9,26 +9,46 @@ import {
   ParseUUIDPipe,
   Patch,
   Post,
+  UploadedFile,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import {
   ApiBadRequestResponse,
   ApiBearerAuth,
+  ApiBody,
   ApiConflictResponse,
+  ApiConsumes,
   ApiCreatedResponse,
   ApiForbiddenResponse,
   ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
   ApiParam,
+  ApiPayloadTooLargeResponse,
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
 import { User } from '@prisma/client';
+import { memoryStorage } from 'multer';
+import { ImageUploadInterceptor } from '../../common/files/image-upload.interceptor';
+import { fieldBadRequest } from '../../common/validation/field-error';
 import { AuthGuard } from '../auth/auth.guard';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { Roles } from '../auth/roles.decorator';
 import { RolesGuard } from '../auth/roles.guard';
+import {
+  COURSE_IMPORT_MAX_BYTES,
+  COURSE_IMPORT_TOO_LARGE_MESSAGE,
+  CourseImportResultDto,
+  ImportCourseRequestDto,
+} from './course-import.dto';
+import {
+  COURSE_IMPORT_ROLES,
+  CourseImportService,
+  parsePublishFlag,
+} from './course-import.service';
 import {
   CourseDto,
   CourseListDto,
@@ -49,7 +69,10 @@ import {
 @Controller('courses')
 @UseGuards(AuthGuard, RolesGuard)
 export class CoursesController {
-  constructor(private readonly coursesService: CoursesService) {}
+  constructor(
+    private readonly coursesService: CoursesService,
+    private readonly courseImportService: CourseImportService,
+  ) {}
 
   @Get()
   @Roles(...COURSE_LIST_ROLES)
@@ -101,6 +124,69 @@ export class CoursesController {
   })
   create(@CurrentUser() user: User, @Body() body: CreateCourseDto) {
     return this.coursesService.create(user, body);
+  }
+
+  @Post('import')
+  @Roles(...COURSE_IMPORT_ROLES)
+  @HttpCode(HttpStatus.CREATED)
+  @ApiConsumes('multipart/form-data')
+  @ApiOperation({
+    summary: 'Імпортувати теоретичний курс з книги Excel',
+    description:
+      'ADMIN заливає .xlsx пакета курсу. Створюється курс DRAFT своєї автошколи: ' +
+      'розділи, уроки (тема Excel лише вказує розділ), матеріали, тести уроків і питання з варіантами. ' +
+      'Excel ID в базу не пишуться. Теорія береться з аркуша матеріалів. ' +
+      'maxAttempts тесту уроку завжди 3. Публікація вимкнена, доки publish не дорівнює true: ' +
+      'тоді спочатку тести, потім уроки, потім курс. ' +
+      'Локальні SVG не копіюються в /uploads/materials: текст брифу зберігається як TEXT, а відповідь містить warnings.',
+  })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['file'],
+      properties: {
+        file: { type: 'string', format: 'binary' },
+        name: { type: 'string' },
+        description: { type: 'string' },
+        publish: { type: 'string', example: 'false' },
+        imagesDir: { type: 'string' },
+      },
+    },
+  })
+  @ApiCreatedResponse({ type: CourseImportResultDto })
+  @ApiBadRequestResponse({
+    description:
+      'Файл не є .xlsx або книга не збігається з мапінгом. Тіло містить errors: [{ field, message }].',
+  })
+  @ApiForbiddenResponse({
+    description: 'Імпортувати курс може лише ADMIN своєї автошколи.',
+  })
+  @ApiPayloadTooLargeResponse({ description: 'Книга більша за 20 МБ.' })
+  @UseInterceptors(
+    new ImageUploadInterceptor('file', COURSE_IMPORT_TOO_LARGE_MESSAGE),
+    FileInterceptor('file', {
+      storage: memoryStorage(),
+      limits: { fileSize: COURSE_IMPORT_MAX_BYTES },
+    }),
+  )
+  importCourse(
+    @CurrentUser() user: User,
+    @UploadedFile() file: Express.Multer.File | undefined,
+    @Body() body: ImportCourseRequestDto,
+  ) {
+    if (!file) {
+      throw fieldBadRequest('file', 'Додайте файл .xlsx.');
+    }
+    const filename = file.originalname?.toLowerCase() ?? '';
+    if (!filename.endsWith('.xlsx')) {
+      throw fieldBadRequest('file', 'Потрібен файл .xlsx.');
+    }
+    return this.courseImportService.importWorkbook(user, file.buffer, {
+      name: body.name,
+      description: body.description,
+      imagesDir: body.imagesDir,
+      publish: parsePublishFlag(body.publish),
+    });
   }
 
   @Patch(':id')
