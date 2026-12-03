@@ -5,6 +5,10 @@ import { UserRole } from '@prisma/client';
 import { AuthGuard } from '../auth/auth.guard';
 import { ROLES_KEY } from '../auth/roles.decorator';
 import { RolesGuard } from '../auth/roles.guard';
+import {
+  COURSE_IMPORT_ROLES,
+  CourseImportService,
+} from './course-import.service';
 import { CoursesController } from './courses.controller';
 import {
   COURSE_ARCHIVE_ROLES,
@@ -12,6 +16,11 @@ import {
   COURSE_WRITE_ROLES,
   CoursesService,
 } from './courses.service';
+
+const importWorkbook = jest.fn();
+const importService = {
+  importWorkbook,
+} as unknown as CourseImportService;
 
 describe('CoursesController', () => {
   it('applies AuthGuard and RolesGuard to the whole controller', () => {
@@ -36,6 +45,7 @@ describe('CoursesController', () => {
     const coursesService = { list: jest.fn().mockResolvedValue(response) };
     const controller = new CoursesController(
       coursesService as unknown as CoursesService,
+      importService,
     );
     const user = { id: 'admin-1', organizationId: 'org-1' };
 
@@ -55,6 +65,16 @@ describe('CoursesController', () => {
       expect(roles).toEqual([...COURSE_WRITE_ROLES]);
     },
   );
+
+  it('restricts import to ADMIN', () => {
+    const roles = new Reflector().get<UserRole[]>(
+      ROLES_KEY,
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- only reads decorator metadata, never invoked
+      CoursesController.prototype.importCourse,
+    );
+
+    expect(roles).toEqual([...COURSE_IMPORT_ROLES]);
+  });
 
   it('restricts archive to ADMIN', () => {
     const roles = new Reflector().get<UserRole[]>(
@@ -87,6 +107,7 @@ describe('CoursesController', () => {
     };
     const controller = new CoursesController(
       coursesService as unknown as CoursesService,
+      importService,
     );
 
     it('create passes the current user and body to the service', async () => {
@@ -122,6 +143,24 @@ describe('CoursesController', () => {
         'course-1',
         body,
       );
+    });
+
+    it('importCourse passes the workbook bytes and options to the service', async () => {
+      const file = {
+        originalname: 'course.xlsx',
+        buffer: Buffer.from('xlsx'),
+      } as Express.Multer.File;
+      importWorkbook.mockResolvedValue({ courseId: 'course-1' });
+
+      await expect(
+        controller.importCourse(user as never, file, { publish: 'true' }),
+      ).resolves.toEqual({ courseId: 'course-1' });
+      expect(importWorkbook).toHaveBeenCalledWith(user, file.buffer, {
+        name: undefined,
+        description: undefined,
+        imagesDir: undefined,
+        publish: true,
+      });
     });
 
     it('archive passes the current user and id to the service', async () => {
