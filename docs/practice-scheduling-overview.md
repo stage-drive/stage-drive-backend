@@ -152,6 +152,12 @@ stateDiagram-v2
 - **Оплата:** `payment_status` (`NOT_PAID | PAID`) — знімок на момент запису. Практику записують лише з актуальною
   оплатою студента `PAID` (Модуль 13), інакше `422`; тож нові заняття завжди `PAID`. Перевіряє
   `PracticePaymentService` — див. [payments-implementation.md](payments-implementation.md).
+- **Сповіщення бронювання (NOTIFICATION-001).** Запит ще не є запланованим заняттям, тож у момент book студент
+  не отримує «практику заплановано». Отримувачі in-app:
+  `practice.booked` — інструктор і ADMIN автошколи;
+  `practice.confirmed` — студент;
+  `practice.rejected` — студент і ADMIN, зокрема коли запит відхилила система через прострочення.
+  Якщо ADMIN створює заняття вже підтвердженим, це інша подія — `practice.assigned`: студент і інструктор.
 
 ---
 

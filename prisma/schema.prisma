@@ -276,6 +276,10 @@ enum NotificationType {
   TEST_FAILED
   PAYMENT_RECORDED
   PAYMENT_STATUS_CHANGED
+  /// За 2 години до теоретичного чи підтвердженого практичного заняття.
+  LESSON_REMINDER
+  /// Критичне системне сповіщення для OWNER і ADMIN.
+  SYSTEM_CRITICAL
 }
 
 /// Статус прочитання. READ лише разом із readAt (CHECK у міграції).

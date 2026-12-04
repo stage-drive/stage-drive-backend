@@ -1,4 +1,4 @@
-import { PaymentStatus } from '@prisma/client';
+import { NotificationType, PaymentStatus } from '@prisma/client';
 
 /** Погоджена бізнес-подія, з якої треба створити сповіщення. */
 export type NotificationEvent =
@@ -7,7 +7,9 @@ export type NotificationEvent =
   | PracticeOutcomeEvent
   | TestPublishedEvent
   | TestResultEvent
-  | PaymentEvent;
+  | PaymentEvent
+  | LessonReminderEvent
+  | SystemCriticalEvent;
 
 type ScheduleEvent = {
   kind: 'schedule.created' | 'schedule.rescheduled' | 'schedule.cancelled';
@@ -19,6 +21,15 @@ type ScheduleEvent = {
   scheduledAt: Date;
 };
 
+/**
+ * Бронювання студента лишається PENDING, поки його не підтвердять.
+ * Тому «заплановано» в момент book не шлеться:
+ * booked — інструктор і ADMIN (запит чекає підтвердження);
+ * confirmed — студент;
+ * rejected — студент і ADMIN.
+ * assigned — інший випадок: ADMIN створив уже підтверджене заняття,
+ * тож студент і інструктор дізнаються одразу.
+ */
 type PracticeEvent = {
   kind:
     | 'practice.booked'
@@ -35,7 +46,31 @@ type PracticeEvent = {
   scheduledAt: Date;
   /** Перенесення студентом знову чекає підтвердження інструктора. */
   awaitingConfirmation?: boolean;
+  /** Автора-користувача немає (прострочення запиту). actorId тоді лише для журналу. */
+  system?: boolean;
 };
+
+export function isSystemNotification(event: NotificationEvent): boolean {
+  return 'system' in event && event.system === true;
+}
+
+/**
+ * In-app за 2 години до початку. Теорія — викладач і студенти групи.
+ * Практика — студент і інструктор підтвердженого заняття.
+ * system: автора немає, нікого не виключаємо. Перенесення міняє час у ключі.
+ */
+type LessonReminderEvent = {
+  kind: 'lesson.reminder';
+  organizationId: string;
+  /** Лише для журналу. */
+  actorId: string;
+  system: true;
+  lessonId: string;
+  scheduledAt: Date;
+} & (
+  | { lessonType: 'THEORY'; groupId: string; topic: string }
+  | { lessonType: 'PRACTICE'; studentId: string; instructorId: string }
+);
 
 type PracticeOutcomeEvent = {
   kind: 'practice.outcome';
@@ -68,6 +103,18 @@ type TestResultEvent = {
   passed: boolean;
   correctCount: number;
   totalQuestions: number;
+};
+
+/** Критичне системне. Отримувачі — OWNER і ADMIN. Листа немає окремої сутності. */
+type SystemCriticalEvent = {
+  kind: 'system.critical';
+  organizationId: string;
+  actorId: string;
+  /** Стабільний ключ події без префікса `system:`. */
+  dedupeKey: string;
+  text: string;
+  /** Немає користувача-автора. Тоді actorId лише для журналу і нікого не виключаємо. */
+  system?: boolean;
 };
 
 type PaymentEvent = {
@@ -105,4 +152,53 @@ export function clipNotificationText(text: string): string {
 export function quoteLabel(value: string): string {
   const clean = value.replace(/\s+/g, ' ').trim();
   return clean.length > 0 ? clean : '—';
+}
+
+/**
+ * Після збереженого in-app для цих подій ще йде лист.
+ * «Інструктор не може провести» — це practice.cancelled: лист той самий,
+ * текст in-app уже інший. Запрошення сюди не входить.
+ * Нагадування, бронювання, відхилення, тести й оплати — лише in-app.
+ */
+export const NOTIFICATION_EMAIL_KINDS = [
+  'practice.cancelled',
+  'practice.confirmed',
+  'practice.rescheduled',
+  'schedule.rescheduled',
+  'schedule.cancelled',
+  'system.critical',
+] as const;
+
+export function notificationSendsEmail(
+  kind: NotificationEvent['kind'],
+): boolean {
+  return (NOTIFICATION_EMAIL_KINDS as readonly string[]).includes(kind);
+}
+
+/** Тема листа не містить тексту користувача. */
+export function notificationEmailSubject(type: NotificationType): string {
+  switch (type) {
+    case NotificationType.PRACTICE_CANCELLED:
+      return 'Практичне заняття скасовано';
+    case NotificationType.PRACTICE_CONFIRMED:
+      return 'Практичне заняття підтверджено';
+    case NotificationType.PRACTICE_RESCHEDULED:
+      return 'Практичне заняття перенесено';
+    case NotificationType.SCHEDULE_RESCHEDULED:
+      return 'Теоретичне заняття перенесено';
+    case NotificationType.SCHEDULE_CANCELLED:
+      return 'Теоретичне заняття скасовано';
+    case NotificationType.SYSTEM_CRITICAL:
+      return 'Важливе системне сповіщення';
+    default:
+      return 'Сповіщення';
+  }
+}
+
+export function escapeNotificationHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }

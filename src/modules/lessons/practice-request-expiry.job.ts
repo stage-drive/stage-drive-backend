@@ -3,9 +3,11 @@ import {
   Logger,
   OnApplicationBootstrap,
   OnModuleDestroy,
+  Optional,
 } from '@nestjs/common';
 import { BookingConfirmation, LessonStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { CONFIRMATION_DEADLINE_HOURS } from './availability';
 
 export const BOOKING_EXPIRED_REASON = 'Інструктор не підтвердив запит вчасно';
@@ -30,10 +32,11 @@ function unknownError(error: unknown): Error {
  * CONFIRMATION_DEADLINE_HOURS до початку: заняття скасовується з
  * confirmationStatus = REJECTED, і час знову вільний.
  *
- * Кожен запуск — один UPDATE: Postgres блокує кожен рядок і перевіряє WHERE
- * ще раз після очікування. Тому кілька екземплярів застосунку не заважають
- * одне одному, а гонка з підтвердженням (воно теж блокує рядок) дає одного
- * переможця. cancelledById лишається null: відхилила система.
+ * Кожен прострочений рядок оновлюється окремим UPDATE з тією самою умовою
+ * PENDING: Postgres блокує рядок і перевіряє WHERE ще раз. Тому кілька
+ * екземплярів застосунку не заважають одне одному, а гонка з підтвердженням
+ * дає одного переможця. Сповіщення йде лише тому рядку, який цей прохід
+ * справді відхилив. cancelledById лишається null: відхилила система.
  * Розклад запусків — як у InvitationEmailQueue: setInterval з unref.
  */
 @Injectable()
@@ -44,7 +47,10 @@ export class PracticeRequestExpiryJob
   private timer: NodeJS.Timeout | null = null;
   private running = false;
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly notifications?: NotificationsService,
+  ) {}
 
   onApplicationBootstrap(): void {
     this.timer = setInterval(() => {
@@ -66,23 +72,54 @@ export class PracticeRequestExpiryJob
     const deadline = new Date(
       now.getTime() + CONFIRMATION_DEADLINE_HOURS * HOUR_MS,
     );
-    const { count } = await this.prisma.drivingLesson.updateMany({
+    const due = await this.prisma.drivingLesson.findMany({
       where: {
         status: LessonStatus.SCHEDULED,
         confirmationStatus: BookingConfirmation.PENDING,
         scheduledAt: { lte: deadline },
       },
-      data: {
-        status: LessonStatus.CANCELLED,
-        confirmationStatus: BookingConfirmation.REJECTED,
-        cancelledAt: now,
-        cancellationReason: BOOKING_EXPIRED_REASON,
+      select: {
+        id: true,
+        organizationId: true,
+        studentId: true,
+        instructorId: true,
+        scheduledAt: true,
       },
     });
-    if (count > 0) {
-      this.logger.log(`Practice booking requests expired count=${count}`);
+    let expired = 0;
+    for (const lesson of due) {
+      const { count } = await this.prisma.drivingLesson.updateMany({
+        where: {
+          id: lesson.id,
+          status: LessonStatus.SCHEDULED,
+          confirmationStatus: BookingConfirmation.PENDING,
+        },
+        data: {
+          status: LessonStatus.CANCELLED,
+          confirmationStatus: BookingConfirmation.REJECTED,
+          cancelledAt: now,
+          cancellationReason: BOOKING_EXPIRED_REASON,
+        },
+      });
+      if (count !== 1) {
+        continue;
+      }
+      expired += 1;
+      await this.notifications?.emit({
+        kind: 'practice.rejected',
+        organizationId: lesson.organizationId,
+        actorId: lesson.instructorId,
+        lessonId: lesson.id,
+        studentId: lesson.studentId,
+        instructorId: lesson.instructorId,
+        scheduledAt: lesson.scheduledAt,
+        system: true,
+      });
     }
-    return count;
+    if (expired > 0) {
+      this.logger.log(`Practice booking requests expired count=${expired}`);
+    }
+    return expired;
   }
 
   /** Не запускає новий прохід, поки попередній не закінчився. */

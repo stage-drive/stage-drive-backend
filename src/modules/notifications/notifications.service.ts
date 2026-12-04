@@ -3,6 +3,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import {
   CoursePublicationStatus,
@@ -20,11 +21,16 @@ import {
 } from '@prisma/client';
 import { isUniqueConstraintOn } from '../../common/prisma/unique-constraint';
 import { PrismaService } from '../../prisma/prisma.service';
+import { MailService } from '../mail/mail.service';
 import { paymentVisibility } from '../payments/payment-roles';
 import {
   clipNotificationText,
+  escapeNotificationHtml,
   formatNotificationWhen,
+  isSystemNotification,
   NotificationEvent,
+  notificationEmailSubject,
+  notificationSendsEmail,
   quoteLabel,
 } from './notification-events';
 import {
@@ -39,6 +45,18 @@ import {
 
 const DEFAULT_PAGE = 1;
 const DEFAULT_LIMIT = 20;
+
+/**
+ * Операційні події, де потрібна реакція адміністрації: новий запит на практику,
+ * скасування, відхилення, неявка. OWNER сюди не входить — це дрібниці розкладу.
+ */
+const ADMIN_ATTENTION_ROLES = [UserRole.ADMIN] as const;
+
+/**
+ * Критичне коло: оплати, а також кадрові й системні події, коли вони з’являться.
+ * Кожну зміну розкладу сюди не кладемо.
+ */
+const CRITICAL_OVERSIGHT_ROLES = [UserRole.OWNER, UserRole.ADMIN] as const;
 
 const notificationSelect = {
   id: true,
@@ -60,8 +78,8 @@ type Draft = {
   type: NotificationType;
   text: string;
   dedupeKey: string;
-  entityType: NotificationEntityType;
-  entityId: string;
+  entityType: NotificationEntityType | null;
+  entityId: string | null;
 };
 
 export const NOTIFICATION_NOT_FOUND_MESSAGE = 'Сповіщення не знайдено.';
@@ -92,14 +110,22 @@ function toDto(row: NotificationRow): NotificationDto {
 /**
  * Створює і зберігає сповіщення на погоджені події розкладу, практики, тестів
  * і оплат. Отримувач завжди належить тій самій автошколі, що й подія.
- * Повтор тієї самої події (той самий dedupeKey) не створює другого рядка.
+ * ADMIN отримує in-app там, де потрібна реакція адміністрації. OWNER — лише
+ * критичне (оплати й майбутні кадрові чи системні події), без дрібниць розкладу.
+ * За 2 години до теорії й підтвердженої практики учасники отримують
+ * LESSON_REMINDER. Повтор тієї самої події (той самий dedupeKey) не створює другого рядка.
+ * Для NOTIFICATION_EMAIL_KINDS після збереженого рядка йде лист. Збій листа
+ * не скасовує in-app і не доходить до бізнес-операції.
  * emit не кидає: збій сповіщення не скасовує вже збережену бізнес-операцію.
  */
 @Injectable()
 export class NotificationsService {
   private readonly logger = new Logger(NotificationsService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly mail?: MailService,
+  ) {}
 
   /**
    * Запис сповіщень події. Кидає 404, якщо автошколу видалено, і 403, якщо
@@ -107,16 +133,20 @@ export class NotificationsService {
    */
   async record(event: NotificationEvent): Promise<number> {
     const organization = await this.requireOrganization(event.organizationId);
-    await this.assertActor(event.organizationId, event.actorId);
-    const drafts = await this.drafts(event, organization.timezone);
+    const system = isSystemNotification(event);
+    const actorRole = system
+      ? null
+      : await this.assertActor(event.organizationId, event.actorId);
+    const drafts = await this.drafts(event, organization.timezone, actorRole);
     const recipientIds = await this.eligibleRecipients(
       event.organizationId,
       event.actorId,
       drafts.map((draft) => draft.recipientId),
-      event.kind === 'test.result',
+      event.kind === 'test.result' || system,
     );
     const allowed = new Set(recipientIds);
     const seen = new Set<string>();
+    const emailed: Draft[] = [];
     let created = 0;
     for (const draft of drafts) {
       if (!allowed.has(draft.recipientId) || seen.has(draft.recipientId)) {
@@ -125,8 +155,12 @@ export class NotificationsService {
       seen.add(draft.recipientId);
       if (await this.insert(event.organizationId, draft)) {
         created += 1;
+        if (notificationSendsEmail(event.kind)) {
+          emailed.push(draft);
+        }
       }
     }
+    await this.emailCopies(event.organizationId, emailed);
     if (created > 0) {
       this.logger.log(
         `Notifications created kind=${event.kind} count=${created} organizationId=${event.organizationId} actorId=${event.actorId}`,
@@ -321,6 +355,7 @@ export class NotificationsService {
   private async drafts(
     event: NotificationEvent,
     timeZone: string,
+    actorRole: UserRole | null,
   ): Promise<Draft[]> {
     const when = (date: Date) => formatNotificationWhen(date, timeZone);
     switch (event.kind) {
@@ -334,31 +369,20 @@ export class NotificationsService {
       case 'practice.rejected':
       case 'practice.cancelled':
       case 'practice.rescheduled':
-        return this.practiceDrafts(event, when(event.scheduledAt));
+        return this.practiceDrafts(event, when(event.scheduledAt), actorRole);
       case 'practice.outcome':
-        return [
-          {
-            recipientId: event.studentId,
-            type:
-              event.outcome === 'COMPLETED'
-                ? NotificationType.PRACTICE_COMPLETED
-                : NotificationType.PRACTICE_NO_SHOW,
-            text:
-              event.outcome === 'COMPLETED'
-                ? `Практичне заняття ${when(event.scheduledAt)} проведено.`
-                : `Зафіксовано неявку на практичне заняття ${when(event.scheduledAt)}.`,
-            dedupeKey: `practice:${event.lessonId}:outcome:${event.outcome}`,
-            entityType: NotificationEntityType.PRACTICE_LESSON,
-            entityId: event.lessonId,
-          },
-        ];
+        return this.practiceOutcomeDrafts(event, when(event.scheduledAt));
       case 'test.published':
         return this.publishedTestDrafts(event);
       case 'test.result':
         return this.testResultDrafts(event);
       case 'payment.recorded':
       case 'payment.status_changed':
-        return [this.paymentDraft(event)];
+        return this.paymentDrafts(event);
+      case 'lesson.reminder':
+        return this.reminderDrafts(event, when(event.scheduledAt));
+      case 'system.critical':
+        return this.systemCriticalDrafts(event);
     }
   }
 
@@ -403,7 +427,7 @@ export class NotificationsService {
     }));
   }
 
-  private practiceDrafts(
+  private async practiceDrafts(
     event: Extract<
       NotificationEvent,
       {
@@ -417,20 +441,25 @@ export class NotificationsService {
       }
     >,
     when: string,
-  ): Draft[] {
+    actorRole: UserRole | null,
+  ): Promise<Draft[]> {
     const both = [event.studentId, event.instructorId];
+    const needsAdmin =
+      event.kind === 'practice.booked' ||
+      event.kind === 'practice.rejected' ||
+      event.kind === 'practice.cancelled';
+    const admins = needsAdmin
+      ? await this.usersByRole(event.organizationId, ADMIN_ATTENTION_ROLES)
+      : [];
     switch (event.kind) {
       case 'practice.booked':
-        return [
-          {
-            recipientId: event.instructorId,
-            type: NotificationType.PRACTICE_BOOKED,
-            text: `Новий запит на практичне заняття ${when}. Потрібне підтвердження.`,
-            dedupeKey: `practice:${event.lessonId}:booked`,
-            entityType: NotificationEntityType.PRACTICE_LESSON,
-            entityId: event.lessonId,
-          },
-        ];
+        return this.sameText(
+          [event.instructorId, ...admins],
+          NotificationType.PRACTICE_BOOKED,
+          `Новий запит на практичне заняття ${when}. Потрібне підтвердження.`,
+          `practice:${event.lessonId}:booked`,
+          event.lessonId,
+        );
       case 'practice.assigned':
         return both.map((recipientId) => ({
           recipientId,
@@ -452,25 +481,15 @@ export class NotificationsService {
           },
         ];
       case 'practice.rejected':
-        return [
-          {
-            recipientId: event.studentId,
-            type: NotificationType.PRACTICE_REJECTED,
-            text: `Запит на практичне заняття ${when} відхилено.`,
-            dedupeKey: `practice:${event.lessonId}:rejected`,
-            entityType: NotificationEntityType.PRACTICE_LESSON,
-            entityId: event.lessonId,
-          },
-        ];
+        return this.sameText(
+          [event.studentId, ...admins],
+          NotificationType.PRACTICE_REJECTED,
+          `Запит на практичне заняття ${when} відхилено.`,
+          `practice:${event.lessonId}:rejected`,
+          event.lessonId,
+        );
       case 'practice.cancelled':
-        return both.map((recipientId) => ({
-          recipientId,
-          type: NotificationType.PRACTICE_CANCELLED,
-          text: `Практичне заняття ${when} скасовано.`,
-          dedupeKey: `practice:${event.lessonId}:cancelled`,
-          entityType: NotificationEntityType.PRACTICE_LESSON,
-          entityId: event.lessonId,
-        }));
+        return this.cancelledPracticeDrafts(event, when, actorRole, admins);
       case 'practice.rescheduled':
         return both.map((recipientId) => ({
           recipientId,
@@ -482,6 +501,204 @@ export class NotificationsService {
           entityType: NotificationEntityType.PRACTICE_LESSON,
           entityId: event.lessonId,
         }));
+    }
+  }
+
+  /**
+   * Скасування інструктором («Не можу провести заняття») студент бачить
+   * окремим текстом: години за це заняття не нараховуються. ADMIN отримує
+   * in-app і на це скасування, і на будь-яке інше.
+   */
+  private cancelledPracticeDrafts(
+    event: {
+      lessonId: string;
+      studentId: string;
+      instructorId: string;
+    },
+    when: string,
+    actorRole: UserRole | null,
+    adminIds: string[],
+  ): Draft[] {
+    const generic = `Практичне заняття ${when} скасовано.`;
+    const byInstructor = actorRole === UserRole.INSTRUCTOR;
+    const dedupeKey = `practice:${event.lessonId}:cancelled`;
+    const draft = (recipientId: string, text: string): Draft => ({
+      recipientId,
+      type: NotificationType.PRACTICE_CANCELLED,
+      text,
+      dedupeKey,
+      entityType: NotificationEntityType.PRACTICE_LESSON,
+      entityId: event.lessonId,
+    });
+    return [
+      draft(
+        event.studentId,
+        byInstructor
+          ? `Заняття скасовано. Інструктор не може провести практику ${when}. Години не нараховуються.`
+          : generic,
+      ),
+      draft(event.instructorId, generic),
+      ...adminIds.map((recipientId) =>
+        draft(
+          recipientId,
+          byInstructor
+            ? `Інструктор не може провести практичне заняття ${when}. Години не нараховуються.`
+            : generic,
+        ),
+      ),
+    ];
+  }
+
+  private async practiceOutcomeDrafts(
+    event: Extract<NotificationEvent, { kind: 'practice.outcome' }>,
+    when: string,
+  ): Promise<Draft[]> {
+    const completed = event.outcome === 'COMPLETED';
+    const text = completed
+      ? `Практичне заняття ${when} проведено.`
+      : `Зафіксовано неявку на практичне заняття ${when}.`;
+    const recipientIds = completed
+      ? [event.studentId]
+      : [
+          event.studentId,
+          ...(await this.usersByRole(
+            event.organizationId,
+            ADMIN_ATTENTION_ROLES,
+          )),
+        ];
+    return this.sameText(
+      recipientIds,
+      completed
+        ? NotificationType.PRACTICE_COMPLETED
+        : NotificationType.PRACTICE_NO_SHOW,
+      text,
+      `practice:${event.lessonId}:outcome:${event.outcome}`,
+      event.lessonId,
+    );
+  }
+
+  private sameText(
+    recipientIds: string[],
+    type: NotificationType,
+    text: string,
+    dedupeKey: string,
+    lessonId: string,
+  ): Draft[] {
+    return recipientIds.map((recipientId) => ({
+      recipientId,
+      type,
+      text,
+      dedupeKey,
+      entityType: NotificationEntityType.PRACTICE_LESSON,
+      entityId: lessonId,
+    }));
+  }
+
+  /** Учасники заняття. ADMIN і OWNER не нагадуємо: це не подія для реакції. */
+  private async reminderDrafts(
+    event: Extract<NotificationEvent, { kind: 'lesson.reminder' }>,
+    when: string,
+  ): Promise<Draft[]> {
+    const dedupeKey = `reminder:2h:${event.lessonId}:${event.scheduledAt.toISOString()}`;
+    if (event.lessonType === 'PRACTICE') {
+      return [event.studentId, event.instructorId].map((recipientId) => ({
+        recipientId,
+        type: NotificationType.LESSON_REMINDER,
+        text: `Через 2 години у вас практичне заняття ${when}.`,
+        dedupeKey,
+        entityType: NotificationEntityType.PRACTICE_LESSON,
+        entityId: event.lessonId,
+      }));
+    }
+    const recipientIds = await this.scheduleAudience(
+      event.organizationId,
+      event.groupId,
+    );
+    const topic = quoteLabel(event.topic);
+    return recipientIds.map((recipientId) => ({
+      recipientId,
+      type: NotificationType.LESSON_REMINDER,
+      text: `Через 2 години у вас теоретичне заняття «${topic}» ${when}.`,
+      dedupeKey,
+      entityType: NotificationEntityType.THEORY_LESSON,
+      entityId: event.lessonId,
+    }));
+  }
+
+  private async systemCriticalDrafts(
+    event: Extract<NotificationEvent, { kind: 'system.critical' }>,
+  ): Promise<Draft[]> {
+    const recipientIds = await this.usersByRole(
+      event.organizationId,
+      CRITICAL_OVERSIGHT_ROLES,
+    );
+    const dedupeKey = `system:${event.dedupeKey}`.slice(0, 200);
+    return recipientIds.map((recipientId) => ({
+      recipientId,
+      type: NotificationType.SYSTEM_CRITICAL,
+      text: event.text,
+      dedupeKey,
+      entityType: null,
+      entityId: null,
+    }));
+  }
+
+  /**
+   * Лист лише для щойно створеного рядка. Помилка SMTP лишається в журналі:
+   * in-app уже збережено і не відкочується.
+   */
+  private async emailCopies(
+    organizationId: string,
+    drafts: Draft[],
+  ): Promise<void> {
+    if (drafts.length === 0) {
+      return;
+    }
+    if (!this.mail) {
+      this.logger.warn(
+        `Notification email skipped reason=mail_not_configured count=${drafts.length} organizationId=${organizationId}`,
+      );
+      return;
+    }
+    try {
+      const users = await this.prisma.user.findMany({
+        where: {
+          id: { in: drafts.map((draft) => draft.recipientId) },
+          organizationId,
+          deletedAt: null,
+        },
+        select: { id: true, email: true },
+      });
+      const emailById = new Map(users.map((user) => [user.id, user.email]));
+      for (const draft of drafts) {
+        const to = emailById.get(draft.recipientId);
+        if (!to) {
+          this.logger.warn(
+            `Notification email skipped reason=no_email recipientId=${draft.recipientId} organizationId=${organizationId}`,
+          );
+          continue;
+        }
+        const text = clipNotificationText(draft.text);
+        try {
+          await this.mail.sendEmail({
+            to,
+            subject: notificationEmailSubject(draft.type),
+            text,
+            html: `<p>${escapeNotificationHtml(text)}</p>`,
+          });
+        } catch (error) {
+          const message =
+            error instanceof Error ? error.message : 'Unknown error';
+          this.logger.error(
+            `Notification email failed recipientId=${draft.recipientId} organizationId=${organizationId}: ${message}`,
+          );
+        }
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      this.logger.error(
+        `Notification email lookup failed organizationId=${organizationId}: ${message}`,
+      );
     }
   }
 
@@ -539,6 +756,23 @@ export class NotificationsService {
     ];
   }
 
+  private async paymentDrafts(
+    event: Extract<
+      NotificationEvent,
+      { kind: 'payment.recorded' | 'payment.status_changed' }
+    >,
+  ): Promise<Draft[]> {
+    const student = this.paymentDraft(event);
+    const oversight = await this.usersByRole(
+      event.organizationId,
+      CRITICAL_OVERSIGHT_ROLES,
+    );
+    return [
+      student,
+      ...oversight.map((recipientId) => ({ ...student, recipientId })),
+    ];
+  }
+
   private paymentDraft(
     event: Extract<
       NotificationEvent,
@@ -569,6 +803,23 @@ export class NotificationsService {
       entityType: NotificationEntityType.PAYMENT,
       entityId: event.paymentId,
     };
+  }
+
+  /** Активні користувачі автошколи з цими ролями. Автора відсіє eligibleRecipients. */
+  private async usersByRole(
+    organizationId: string,
+    roles: readonly UserRole[],
+  ): Promise<string[]> {
+    const users = await this.prisma.user.findMany({
+      where: {
+        organizationId,
+        deletedAt: null,
+        status: UserStatus.ACTIVE,
+        role: { in: [...roles] },
+      },
+      select: { id: true },
+    });
+    return users.map((user) => user.id);
   }
 
   /** Викладач групи і студенти з активним зарахуванням цієї автошколи. */
@@ -895,10 +1146,10 @@ export class NotificationsService {
   private async assertActor(
     organizationId: string,
     actorId: string,
-  ): Promise<void> {
+  ): Promise<UserRole> {
     const actor = await this.prisma.user.findFirst({
       where: { id: actorId, deletedAt: null },
-      select: { organizationId: true },
+      select: { organizationId: true, role: true },
     });
     if (!actor || actor.organizationId !== organizationId) {
       this.logger.warn(
@@ -906,6 +1157,7 @@ export class NotificationsService {
       );
       throw new ForbiddenException('Insufficient permissions');
     }
+    return actor.role;
   }
 
   private async requireOrganization(organizationId: string) {
