@@ -105,7 +105,14 @@ type TestResultEvent = {
   totalQuestions: number;
 };
 
-/** Критичне системне. Отримувачі — OWNER і ADMIN. Листа немає окремої сутності. */
+/**
+ * Аварія поза звичайним workflow розкладу, практики, тестів і оплат.
+ * Скасування, перенесення і підтвердження лишаються своїми типами.
+ * Зараз виробника немає: «не можу провести» — це cancel з reason,
+ * масового скасування дня немає, зняття курсу не зриває доступ після старту.
+ * studentIds — постраждалі студенти. notifyStaff додає OWNER і ADMIN.
+ * Окремої сутності немає: переходу з картки не буде.
+ */
 type SystemCriticalEvent = {
   kind: 'system.critical';
   organizationId: string;
@@ -113,6 +120,9 @@ type SystemCriticalEvent = {
   /** Стабільний ключ події без префікса `system:`. */
   dedupeKey: string;
   text: string;
+  studentIds: string[];
+  /** OWNER і ADMIN цієї автошколи. Автор серед них копію не отримує. */
+  notifyStaff: boolean;
   /** Немає користувача-автора. Тоді actorId лише для журналу і нікого не виключаємо. */
   system?: boolean;
 };

@@ -1,11 +1,14 @@
 import {
+  Body,
   Controller,
+  Delete,
   Get,
   HttpCode,
   HttpStatus,
   Param,
   ParseUUIDPipe,
   Patch,
+  Post,
   Query,
   UseGuards,
 } from '@nestjs/common';
@@ -26,6 +29,8 @@ import { CurrentUser } from '../auth/current-user.decorator';
 import { Roles } from '../auth/roles.decorator';
 import { RolesGuard } from '../auth/roles.guard';
 import {
+  DeleteNotificationsDto,
+  DeleteNotificationsResultDto,
   ListNotificationsQueryDto,
   MarkAllNotificationsReadDto,
   NotificationEntityDto,
@@ -150,6 +155,62 @@ export class NotificationsController {
     @Param('id', ParseUUIDPipe) id: string,
   ) {
     return this.notifications.markUnread(user, id);
+  }
+
+  @Post('delete')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Видалити вибрані свої сповіщення',
+    description:
+      'Прибирає лише ті id зі списку, які належать поточному користувачу в його автошколі. ' +
+      'Чужий id не видаляє рядок і не дає 404: його просто немає серед deleted. ' +
+      'Порожній ids або не-UUID — 400.',
+  })
+  @ApiOkResponse({ type: DeleteNotificationsResultDto })
+  @ApiBadRequestResponse({
+    description:
+      'ids відсутній, порожній, довший за 100, з повтором або не з UUID.',
+  })
+  @ApiNotFoundResponse({
+    description: 'Автошколу не знайдено або її видалено.',
+  })
+  removeMany(@CurrentUser() user: User, @Body() body: DeleteNotificationsDto) {
+    return this.notifications.removeMany(user, body.ids);
+  }
+
+  @Delete('clear')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Видалити всі свої сповіщення',
+    description:
+      'Прибирає всі сповіщення поточного користувача в його автошколі. ' +
+      'Чужі рядки не змінюються. Якщо списку немає, deleted = 0.',
+  })
+  @ApiOkResponse({ type: DeleteNotificationsResultDto })
+  @ApiNotFoundResponse({
+    description: 'Автошколу не знайдено або її видалено.',
+  })
+  clear(@CurrentUser() user: User) {
+    return this.notifications.clear(user);
+  }
+
+  @Delete(':id')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Видалити своє сповіщення',
+    description:
+      'Прибирає одне сповіщення отримувача в його автошколі. ' +
+      'deleted дорівнює 1. unreadCount — лічильник після видалення. ' +
+      'Чуже сповіщення або сповіщення іншої автошколи — 404.',
+  })
+  @ApiParam({ name: 'id', format: 'uuid' })
+  @ApiOkResponse({ type: DeleteNotificationsResultDto })
+  @ApiBadRequestResponse({ description: 'id не є UUID.' })
+  @ApiNotFoundResponse({
+    description: 'Сповіщення не знайдено або автошколу видалено.',
+  })
+  remove(@CurrentUser() user: User, @Param('id', ParseUUIDPipe) id: string) {
+    return this.notifications.remove(user, id);
   }
 
   @Get(':id/target')

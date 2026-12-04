@@ -26,7 +26,7 @@ export function configureSwagger(app: INestApplication) {
     )
     .addTag(
       'notifications',
-      'Сповіщення поточного користувача: індикатор, dropdown, Notification Center, статуси read/unread і перехід до пов’язаної сутності',
+      'Сповіщення поточного користувача: індикатор, dropdown, Notification Center, статуси read/unread, видалення одного, вибраних і всього списку, перехід до пов’язаної сутності',
     )
     .addBearerAuth()
     .build();
