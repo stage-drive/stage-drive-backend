@@ -35,6 +35,7 @@ import {
 } from './notification-events';
 import {
   ListNotificationsQueryDto,
+  DeleteNotificationsResultDto,
   MarkAllNotificationsReadDto,
   NotificationDto,
   NotificationEntityDto,
@@ -111,7 +112,9 @@ function toDto(row: NotificationRow): NotificationDto {
  * Створює і зберігає сповіщення на погоджені події розкладу, практики, тестів
  * і оплат. Отримувач завжди належить тій самій автошколі, що й подія.
  * ADMIN отримує in-app там, де потрібна реакція адміністрації. OWNER — лише
- * критичне (оплати й майбутні кадрові чи системні події), без дрібниць розкладу.
+ * оплати і SYSTEM_CRITICAL з notifyStaff, без дрібниць розкладу.
+ * SYSTEM_CRITICAL не замінює SCHEDULE_* і PRACTICE_*: його кличуть лише
+ * на аварію поза workflow, зі списком студентів. Такого виклику зараз немає.
  * За 2 години до теорії й підтвердженої практики учасники отримують
  * LESSON_REMINDER. Повтор тієї самої події (той самий dedupeKey) не створює другого рядка.
  * Для NOTIFICATION_EMAIL_KINDS після збереженого рядка йде лист. Збій листа
@@ -275,6 +278,69 @@ export class NotificationsService {
     });
     return {
       updated: updated.count,
+      unreadCount: await this.countUnread(actor.organizationId, actor.id),
+    };
+  }
+
+  /**
+   * Видаляє своє сповіщення. Чуже або з іншої автошколи — 404.
+   * unreadCount уже після видалення.
+   */
+  async remove(
+    actor: User,
+    notificationId: string,
+  ): Promise<DeleteNotificationsResultDto> {
+    await this.requireOrganization(actor.organizationId);
+    const deleted = await this.prisma.notification.deleteMany({
+      where: {
+        id: notificationId,
+        organizationId: actor.organizationId,
+        recipientId: actor.id,
+      },
+    });
+    if (deleted.count === 0) {
+      throw new NotFoundException(NOTIFICATION_NOT_FOUND_MESSAGE);
+    }
+    return this.deletionResult(actor, deleted.count);
+  }
+
+  /**
+   * Видаляє свої сповіщення з переданого списку. Чужий id не чіпає і не
+   * вважає помилкою: у deleted лише реально прибрані рядки.
+   */
+  async removeMany(
+    actor: User,
+    notificationIds: string[],
+  ): Promise<DeleteNotificationsResultDto> {
+    await this.requireOrganization(actor.organizationId);
+    const deleted = await this.prisma.notification.deleteMany({
+      where: {
+        id: { in: notificationIds },
+        organizationId: actor.organizationId,
+        recipientId: actor.id,
+      },
+    });
+    return this.deletionResult(actor, deleted.count);
+  }
+
+  /** Видаляє всі свої сповіщення в автошколі. Чужі рядки не чіпає. */
+  async clear(actor: User): Promise<DeleteNotificationsResultDto> {
+    await this.requireOrganization(actor.organizationId);
+    const deleted = await this.prisma.notification.deleteMany({
+      where: {
+        organizationId: actor.organizationId,
+        recipientId: actor.id,
+      },
+    });
+    return this.deletionResult(actor, deleted.count);
+  }
+
+  private async deletionResult(
+    actor: User,
+    deleted: number,
+  ): Promise<DeleteNotificationsResultDto> {
+    return {
+      deleted,
       unreadCount: await this.countUnread(actor.organizationId, actor.id),
     };
   }
@@ -628,10 +694,10 @@ export class NotificationsService {
   private async systemCriticalDrafts(
     event: Extract<NotificationEvent, { kind: 'system.critical' }>,
   ): Promise<Draft[]> {
-    const recipientIds = await this.usersByRole(
-      event.organizationId,
-      CRITICAL_OVERSIGHT_ROLES,
-    );
+    const staff = event.notifyStaff
+      ? await this.usersByRole(event.organizationId, CRITICAL_OVERSIGHT_ROLES)
+      : [];
+    const recipientIds = [...event.studentIds, ...staff];
     const dedupeKey = `system:${event.dedupeKey}`.slice(0, 200);
     return recipientIds.map((recipientId) => ({
       recipientId,

@@ -8,7 +8,7 @@ import { BookingConfirmation, LessonStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { NotificationsService } from './notifications.service';
 
-/** За скільки до початку створюється нагадування. 24 години — поза MVP. */
+/** За скільки до початку створюється нагадування. 24 години — поза MVP notifications. */
 export const LESSON_REMINDER_LEAD_MS = 2 * 60 * 60 * 1000;
 /**
  * Скільки ще після позначки «рівно за 2 години» тік встигає створити рядок.

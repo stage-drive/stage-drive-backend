@@ -59,6 +59,7 @@ describe('NotificationsService', () => {
       findFirst: jest.fn(),
       update: jest.fn(),
       updateMany: jest.fn(),
+      deleteMany: jest.fn(),
     },
   };
   let service: NotificationsService;
@@ -804,21 +805,31 @@ describe('NotificationsService', () => {
         kind: 'system.critical',
         organizationId: ORG,
         actorId: 'admin-1',
-        dedupeKey: 'disk-full',
-        text: 'Диск <повний> & майже.',
+        dedupeKey: 'learning-blocked:group-1',
+        text: 'Навчання зупинено поза розкладом. Доступ <зірвано> & потрібна реакція.',
+        studentIds: ['student-1'],
+        notifyStaff: true,
       }),
-    ).resolves.toBe(2);
+    ).resolves.toBe(3);
     expect(
       createdRows()
         .map((row) => row.recipientId)
         .sort(),
-    ).toEqual(['admin-2', 'owner-1']);
+    ).toEqual(['admin-2', 'owner-1', 'student-1']);
+    expect(
+      createdRows().every(
+        (row) => row.type === NotificationType.SYSTEM_CRITICAL,
+      ),
+    ).toBe(true);
     expect(mail.sendEmail).toHaveBeenCalledWith(
       expect.objectContaining({
-        to: 'owner@example.com',
+        to: 'student@example.com',
         subject: 'Важливе системне сповіщення',
-        html: '<p>Диск &lt;повний&gt; &amp; майже.</p>',
+        html: '<p>Навчання зупинено поза розкладом. Доступ &lt;зірвано&gt; &amp; потрібна реакція.</p>',
       }),
+    );
+    expect(mail.sendEmail).toHaveBeenCalledWith(
+      expect.objectContaining({ to: 'owner@example.com' }),
     );
     expect(mail.sendEmail).not.toHaveBeenCalledWith(
       expect.objectContaining({ to: 'admin@example.com' }),
@@ -982,6 +993,53 @@ describe('NotificationsService', () => {
       data: expect.objectContaining({
         readStatus: NotificationReadStatus.READ,
       }),
+    });
+  });
+
+  it('deletes only the actor notification and returns the unread count', async () => {
+    prisma.notification.deleteMany.mockResolvedValue({ count: 0 });
+    await expect(
+      service.remove(actor('student-1'), 'n-1'),
+    ).rejects.toMatchObject({ message: NOTIFICATION_NOT_FOUND_MESSAGE });
+
+    prisma.notification.deleteMany.mockResolvedValue({ count: 1 });
+    prisma.notification.count.mockResolvedValue(2);
+    await expect(service.remove(actor('student-1'), 'n-1')).resolves.toEqual({
+      deleted: 1,
+      unreadCount: 2,
+    });
+    expect(prisma.notification.deleteMany).toHaveBeenLastCalledWith({
+      where: {
+        id: 'n-1',
+        organizationId: ORG,
+        recipientId: 'student-1',
+      },
+    });
+  });
+
+  it('deletes only the actor ids from a list and clears only their inbox', async () => {
+    prisma.notification.deleteMany.mockResolvedValue({ count: 2 });
+    prisma.notification.count.mockResolvedValue(1);
+
+    await expect(
+      service.removeMany(actor('student-1'), ['n-1', 'n-2', 'foreign']),
+    ).resolves.toEqual({ deleted: 2, unreadCount: 1 });
+    expect(prisma.notification.deleteMany).toHaveBeenCalledWith({
+      where: {
+        id: { in: ['n-1', 'n-2', 'foreign'] },
+        organizationId: ORG,
+        recipientId: 'student-1',
+      },
+    });
+
+    prisma.notification.deleteMany.mockResolvedValue({ count: 4 });
+    prisma.notification.count.mockResolvedValue(0);
+    await expect(service.clear(actor('student-1'))).resolves.toEqual({
+      deleted: 4,
+      unreadCount: 0,
+    });
+    expect(prisma.notification.deleteMany).toHaveBeenLastCalledWith({
+      where: { organizationId: ORG, recipientId: 'student-1' },
     });
   });
 

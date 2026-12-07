@@ -9,6 +9,9 @@ describe('NotificationsController', () => {
     markRead: jest.fn(),
     markUnread: jest.fn(),
     markAllRead: jest.fn(),
+    remove: jest.fn(),
+    removeMany: jest.fn(),
+    clear: jest.fn(),
     target: jest.fn(),
   };
   const controller = new NotificationsController(
@@ -63,6 +66,32 @@ describe('NotificationsController', () => {
       unreadCount: 0,
     });
     expect(notifications.markAllRead).toHaveBeenCalledWith(user);
+  });
+
+  it('deletes a notification of the current user', async () => {
+    notifications.remove.mockResolvedValue({ deleted: 1, unreadCount: 1 });
+
+    await expect(controller.remove(user, 'n-1')).resolves.toEqual({
+      deleted: 1,
+      unreadCount: 1,
+    });
+    expect(notifications.remove).toHaveBeenCalledWith(user, 'n-1');
+  });
+
+  it('deletes selected notifications and clears the inbox', async () => {
+    notifications.removeMany.mockResolvedValue({ deleted: 2, unreadCount: 0 });
+    notifications.clear.mockResolvedValue({ deleted: 5, unreadCount: 0 });
+
+    await expect(
+      controller.removeMany(user, { ids: ['n-1', 'n-2'] }),
+    ).resolves.toEqual({ deleted: 2, unreadCount: 0 });
+    expect(notifications.removeMany).toHaveBeenCalledWith(user, ['n-1', 'n-2']);
+
+    await expect(controller.clear(user)).resolves.toEqual({
+      deleted: 5,
+      unreadCount: 0,
+    });
+    expect(notifications.clear).toHaveBeenCalledWith(user);
   });
 
   it('returns the related entity of the current user notification', async () => {
